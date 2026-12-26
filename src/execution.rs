@@ -159,6 +159,10 @@ impl Bridge {
             .post("/v1/orders/place", &body)
             .await
             .context("placement unconfirmed, reconcile before retry")?;
+        if v["submitted"] == false {
+            journal.submitted(index, None)?;
+            bail!("bridge declined placement before submission")
+        }
         ensure!(
             v["submitted"] == true && v["dryRun"] == false,
             "placement unconfirmed, reconcile before retry"
@@ -168,10 +172,19 @@ impl Bridge {
             .filter(|s| !s.is_empty())
             .context("no receipt, reconcile before retry")?
             .to_owned();
-        journal.submitted(index, Some(id.clone()))?;
+        let placed: Order = serde_json::from_value(v["rounded"].clone())?;
+        let risk: Amount = serde_json::from_value(v["risk"]["notionalUsd"].clone())?;
+        ensure!(
+            &placed == order && risk.0 <= 100,
+            "unexpected receipt, reconcile before retry"
+        );
+        journal
+            .submitted(index, Some(id.clone()))
+            .context("journal update failed, reconcile before retry")?;
         Ok(Receipt {
             dry_run: false,
             order_id: Some(id),
+            notional_usd: risk.to_string(),
             ..receipt
         })
     }

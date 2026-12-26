@@ -33,7 +33,7 @@ pub struct Trade {
     pub side: Side,
     pub price: Amount,
     pub quantity: Amount,
-    pub timestamp: String,
+    pub timestamp: Amount,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,7 +79,7 @@ pub(crate) fn fresh(ts: u64) -> Result<()> {
     ensure!(
         now()?
             .checked_sub(ts)
-            .is_some_and(|age| age <= STALE.as_millis() as u64),
+            .is_some_and(|age| age < STALE.as_millis() as u64),
         "stale or future BBO"
     );
     Ok(())
@@ -207,8 +207,7 @@ impl Feed {
                         ensure!(
                             self.trades
                                 && !trade.trade_id.is_empty()
-                                && trade.trade_id.len() <= 256
-                                && trade.timestamp.parse::<u64>()? > 0,
+                                && trade.trade_id.len() <= 256,
                             "invalid print"
                         );
                         if !self.prints.insert(&trade.trade_id) {

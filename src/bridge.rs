@@ -66,11 +66,7 @@ impl Http {
             .json(body)
             .send()
             .await?;
-        ensure!(
-            res.status().is_success(),
-            "bridge rejected {path} (HTTP {})",
-            res.status().as_u16()
-        );
+        let status = res.status();
         let mut data = Vec::new();
         while let Some(chunk) = res.chunk().await? {
             ensure!(
@@ -79,7 +75,23 @@ impl Http {
             );
             data.extend(chunk);
         }
-        Ok(serde_json::from_slice(&data)?)
+        let value: Value = serde_json::from_slice(&data)?;
+        // A 409 with submitted=null remains ambiguous. Only an explicit false
+        // from the bridge placement handler proves that no order was sent.
+        let error = &value["error"]["data"];
+        if path == "/v1/orders/place"
+            && status == 409
+            && error["kind"] == "placement"
+            && error["submitted"] == false
+        {
+            return Ok(serde_json::json!({"submitted":false}));
+        }
+        ensure!(
+            status.is_success(),
+            "bridge rejected {path} (HTTP {})",
+            status.as_u16()
+        );
+        Ok(value)
     }
 }
 
@@ -182,8 +194,11 @@ impl Bridge {
     pub async fn shutdown(mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             drop(child.stdin.take());
-            if timeout(Duration::from_secs(4), child.wait()).await.is_err() {
-                child.kill().await?;
+            match timeout(Duration::from_secs(4), child.wait()).await {
+                Ok(status) => {
+                    status?;
+                }
+                Err(_) => child.kill().await?,
             }
         }
         Ok(())

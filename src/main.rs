@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rust_siebly_exec_starter::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Parser)]
@@ -19,6 +19,7 @@ struct Cli {
     /// Start a temporary Node sidecar from SIEBLY_BRIDGE_DIR
     #[arg(long, global = true)]
     managed: bool,
+    /// Enable managed writes with --confirm (Hyperliquid referral and potential 0.1% fee)
     #[arg(long, global = true)]
     live: bool,
     /// Explicitly confirm live placement or cancellation
@@ -26,7 +27,8 @@ struct Cli {
     confirm: bool,
     #[arg(long, global = true, default_value = "table")]
     format: Format,
-    #[arg(long,global=true,default_value_t=30,value_parser=clap::value_parser!(u64).range(1..=86400))]
+    /// Wall-clock limit in seconds, including startup
+    #[arg(long, global = true, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86400))]
     duration: u64,
     #[arg(long, global = true, default_value = "binance", value_delimiter = ',')]
     exchange: Vec<Venue>,
@@ -99,16 +101,57 @@ impl Cli {
     fn print(&self, kind: &str, i: &Instrument, data: Value) {
         match self.format {
             Format::Ndjson => println!("{}", data),
-            Format::Table => println!(
-                "{:<13} {:<12} {:<12} {}",
-                kind,
-                serde_json::to_value(i.exchange).unwrap().as_str().unwrap(),
-                i.symbol,
-                data
-            ),
+            Format::Table => {
+                let field = |name: &str| data.pointer(name).and_then(Value::as_str).unwrap_or("-");
+                let detail = match kind {
+                    "bbo" => format!(
+                        "bid {} x {}    ask {} x {}",
+                        field("/book/bidPrice"),
+                        field("/book/bidSize"),
+                        field("/book/askPrice"),
+                        field("/book/askSize")
+                    ),
+                    "trade" => format!(
+                        "{} {} @ {}    id {}",
+                        field("/trade/side"),
+                        field("/trade/quantity"),
+                        field("/trade/price"),
+                        field("/trade/tradeId")
+                    ),
+                    "cancel" => format!(
+                        "id {}    cancelled {}",
+                        field("/orderId"),
+                        data["cancelled"]
+                    ),
+                    "reconnecting" => format!("stale {}", data["stale"]),
+                    "unavailable" => "upstream error".into(),
+                    _ => format!(
+                        "{} {} {} @ {}    USD {}    id {}",
+                        field("/order/timeInForce"),
+                        field("/order/side"),
+                        field("/order/quantity"),
+                        field("/order/price"),
+                        field("/notionalUsd"),
+                        field("/orderId")
+                    ),
+                };
+                println!(
+                    "{kind:<13} {:<12} {:<12} {detail}",
+                    i.exchange.to_possible_value().unwrap().get_name(),
+                    i.symbol
+                );
+            }
         }
     }
-    async fn execute(&self, bridge: &Bridge, instruments: &[Instrument]) -> Result<()> {
+    async fn execute(
+        &self,
+        bridge: &Bridge,
+        instruments: &[Instrument],
+        writing: &Cell<bool>,
+    ) -> Result<()> {
+        if matches!(self.format, Format::Table) {
+            println!("{:<13} {:<12} {:<12} DETAILS", "EVENT", "VENUE", "SYMBOL");
+        }
         let i = &instruments[0];
         let mut starter = match &self.command {
             Action::RunStrategy {
@@ -133,7 +176,9 @@ impl Cli {
                 )?)
             }
             Action::CancelOwned { order_id } => {
+                writing.set(self.live);
                 let cancelled = bridge.cancel_owned(i, order_id).await?;
+                writing.set(false);
                 self.print("cancel",i,json!({"instrument":i,"orderId":order_id,"cancelled":cancelled,"dryRun":!cancelled}));
                 return Ok(());
             }
@@ -178,7 +223,10 @@ impl Cli {
             let receipt = if matches!(self.command, Action::Preview(_)) {
                 bridge.preview(&order, &event).await?
             } else {
-                bridge.place(&order, &event).await?
+                writing.set(self.live);
+                let result = bridge.place(&order, &event).await?;
+                writing.set(false);
+                result
             };
             self.print(
                 if receipt.dry_run {
@@ -233,10 +281,23 @@ impl Cli {
         } else {
             Bridge::connect(self.bridge.as_deref().unwrap_or("http://127.0.0.1:8765"))?
         };
+        let writing = Cell::new(false);
+        let interrupted = |expired: bool| {
+            ensure!(
+                !writing.get(),
+                "live operation interrupted, reconcile before retry"
+            );
+            ensure!(
+                !expired || watch || matches!(self.command, Action::RunStrategy { .. }),
+                "deadline expired"
+            );
+            Ok(())
+        };
         let result = tokio::select! {
-            r=self.execute(&bridge,&instruments)=>r,
-            _=sleep_until(deadline)=>if watch || matches!(self.command,Action::RunStrategy{..}){Ok(())}else{Err(anyhow::anyhow!("deadline expired"))},
-            _=&mut stop=>Ok(()),
+            biased;
+            _ = &mut stop => interrupted(false),
+            _ = sleep_until(deadline) => interrupted(true),
+            r = self.execute(&bridge,&instruments,&writing) => r,
         };
         bridge.shutdown().await?;
         result
