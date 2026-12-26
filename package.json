@@ -1,0 +1,14 @@
+{
+  "name": "rust-siebly-exec-starter",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "cargo check --locked --all-targets",
+    "build": "cargo build --locked --all-targets",
+    "lint": "cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings",
+    "test": "node scripts/bridge.mjs && cargo test --locked --offline && cargo build --locked --offline && node tests/offline.mjs",
+    "test:live": "node scripts/live.mjs",
+    "verify:package": "node scripts/verify.mjs"
+  }
+}
